@@ -534,6 +534,9 @@ public sealed partial class RectangleBatchPlotForm : Window
     }
 
     private void HighlightTimer_Tick(object? sender, EventArgs e)
+        => ApplyPendingHighlight();
+
+    private void ApplyPendingHighlight()
     {
         _highlightTimer?.Stop();
         if (_printCts != null)
@@ -651,7 +654,7 @@ public sealed partial class RectangleBatchPlotForm : Window
 
     private void PreviewButton_Click(object sender, RoutedEventArgs e)
     {
-        if (((Button)sender).DataContext is not Row row)
+        if (_printCts != null || ((Button)sender).DataContext is not Row row)
         {
             return;
         }
@@ -706,6 +709,85 @@ public sealed partial class RectangleBatchPlotForm : Window
             PendingPlotPreview.Take();
             MessageBox.Show("打印预览失败: " + ex.Message, Title, MessageBoxButton.OK, MessageBoxImage.Error);
             CadWindowFocus.RestoreDialog(this);
+        }
+    }
+
+    private void BatchPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (_printCts != null || IsDwgOutput || IsDwfOutput)
+        {
+            return;
+        }
+
+        _grid.CommitEdit(DataGridEditingUnit.Row, true);
+        if (!_rows.Any(row => row.Selected))
+        {
+            MessageBox.Show(this, "请先勾选要预览的图纸。", Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        try
+        {
+            SaveCurrentPlotOptions(onlyIfChanged: true);
+            using var preview = new BatchPdfPreview(_rows.Select(row => row.Job));
+            using var cancellation = new CancellationTokenSource();
+            ApplyLeaveMarginSelection(preview.Jobs);
+            var device = SelectedDevice();
+            var style = SelectedStyle();
+            var output = SelectedOutputFormat + (_mergePdf.IsChecked == true ? "（合并）" : "")
+                + "   ·   " + GetOutputLocationDescription();
+            var window = new BatchPreviewWindow(preview.Jobs, output, cancellation, viewer =>
+            {
+                // CAD 调用留在宿主线程，仅在单页结束、释放文档锁后刷新预览。
+                var token = cancellation.Token;
+                BatchPlotHostProgress.Begin();
+                try
+                {
+                    CustomPaperBatchPreparer.Prepare(preview.Jobs, device);
+                    StampSkipNotices.Reset();
+                    PlotterService.PlotManyWithProgress(preview.Jobs, device, style, _document, _settings,
+                        cancellationToken: token,
+                        afterJob: result =>
+                        {
+                            preview.CapturePage(result.Job);
+                            token.ThrowIfCancellationRequested();
+                            viewer.PageCompleted(result.Job, result.Error?.Message);
+                            Pump();
+                            token.ThrowIfCancellationRequested();
+                        });
+                }
+                finally
+                {
+                    BatchPlotHostProgress.End();
+                    preview.CaptureDiagnostics();
+                    StampSkipNotices.Reset();
+                }
+
+                var notices = preview.SelectedStampSummary();
+                if (notices.Length > 0)
+                {
+                    MessageBox.Show(viewer, "预览中有签章或二维码未生成。" + notices,
+                        Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            });
+
+            _printCts = cancellation;
+            try
+            {
+                if (CadDialog.ShowModal(window, this) != true) return;
+            }
+            finally
+            {
+                _printCts = null;
+                if (IsLoaded) ApplyPendingHighlight();
+            }
+
+            // 只允许从本次预览直接打印时复用这些文件。回到主清单再打印会重新出图。
+            if (IsLoaded && !cancellation.IsCancellationRequested) Print(preview);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "整批预览失败：" + ex.Message, Title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -2225,7 +2307,7 @@ public sealed partial class RectangleBatchPlotForm : Window
         Print();
     }
 
-    private void Print()
+    private void Print(BatchPdfPreview? preview = null)
     {
         _grid.CommitEdit(DataGridEditingUnit.Row, true);
         RefreshOutputPaths();
@@ -2235,7 +2317,8 @@ public sealed partial class RectangleBatchPlotForm : Window
             return;
         }
 
-        var selected = _rows.Where(row => row.Selected).Select(row => row.Job).ToList();
+        var previewPages = preview?.SelectedPages();
+        var selected = _rows.Where(row => previewPages?.ContainsKey(row.Job) ?? row.Selected).Select(row => row.Job).ToList();
         if (selected.Count == 0)
         {
             MessageBox.Show("没有勾选任何矩形框。", Title, MessageBoxButton.OK, MessageBoxImage.Information);
@@ -2302,8 +2385,12 @@ public sealed partial class RectangleBatchPlotForm : Window
         var dualDwf = PlotOutputFormats.IncludesDwfCompanion(outputFormat);
         var dualDxf = PlotOutputFormats.IncludesDxfCompanion(outputFormat);
         var mergedOutputPaths = new List<string>();
+        var started = 0;
         var completed = 0;
         var printLogLines = new List<string>();
+        if (_settings.GeneratePrintLog) preview?.AppendDiagnosticsTo(printLogLines);
+
+        string StampSummary() => preview?.SelectedStampSummary() ?? StampSkipNotices.BuildSummaryText();
 
         // 常规设置中的“生成打印日志”是全局日志总开关；关闭时只保留界面状态和错误提示，
         // 不在内存累计日志，也不触发日志目录或文件创建。
@@ -2356,7 +2443,9 @@ public sealed partial class RectangleBatchPlotForm : Window
         try
         {
             // 切换按钮为"停止"状态
+            StampSkipNotices.Reset();
             _printCts = new CancellationTokenSource();
+            _batchPreviewButton.IsEnabled = false;
             _printButton.Content = "停止";
             _printButton.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(200, 40, 40));
             _printButton.BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(160, 30, 30));
@@ -2369,7 +2458,8 @@ public sealed partial class RectangleBatchPlotForm : Window
                 selected.Count,
                 () => _printCts?.Cancel());
 
-            if (mergePdf && !_settings.KeepIndividualPdfsWhenMerging)
+            var mergeOnly = mergePdf && !_settings.KeepIndividualPdfsWhenMerging;
+            if (mergeOnly && previewPages == null)
             {
                 temporaryDirectory = Path.Combine(Path.GetTempPath(), "ZwcadBatchPlot", "RectangleMerge_" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(temporaryDirectory);
@@ -2380,49 +2470,62 @@ public sealed partial class RectangleBatchPlotForm : Window
             }
 
             _status.Text = $"打印中... 0 / {selected.Count}";
-            progress.Report(0, selected.Count, "准备自定义纸张与输出路径…");
+            progress.Report(0, selected.Count, previewPages == null ? "准备自定义纸张与输出路径…" : "准备保存已预览的图纸…");
             Pump();
+            _printCts.Token.ThrowIfCancellationRequested();
 
-            // 汇总本批所有任意加长尺寸后只更新一次实际 PMP，再进入连续打印。
-            CustomPaperBatchPreparer.Prepare(selected, device);
-            StampSkipNotices.Reset();
-            var results = PdfRasterExport.PlotMany(
-                selected, device, SelectedStyle(), _document, _settings,
-                beforeJob: job =>
-                {
-                    completed++;
-                    _status.Text = $"打印中... {completed} / {selected.Count}";
-                    var finalOutput = originalPaths.TryGetValue(job, out var path) ? path : job.OutputPath;
-                    var detail =
-                        $"第 {completed} / {selected.Count} 张\n" +
-                        $"布局：{job.SpaceName}\n" +
-                        $"输出：{System.IO.Path.GetFileName(finalOutput)}";
-                    progress?.Report(completed, selected.Count, detail);
-                    AppendPrintLog(
-                        "INFO",
-                        $"开始打印 {completed}/{selected.Count}；源文件={job.SourceFile}；布局={job.SpaceName}；输出={finalOutput}");
-                    Visibility = System.Windows.Visibility.Visible;
-                    Activate();
-                    Pump();
-                },
-                cancellationToken: _printCts.Token);
-
-            foreach (var result in results)
+            void ReportJob(PlotJob job)
             {
-                var finalOutput = originalPaths.TryGetValue(result.Job, out var path)
-                    ? path
-                    : result.Job.OutputPath;
+                started++;
+                _status.Text = $"打印中... {started} / {selected.Count}";
+                var finalOutput = originalPaths.TryGetValue(job, out var path) ? path : job.OutputPath;
+                var detail =
+                    $"第 {started} / {selected.Count} 张\n" +
+                    $"布局：{job.SpaceName}\n" +
+                    $"输出：{System.IO.Path.GetFileName(finalOutput)}";
+                progress?.Report(started, selected.Count, detail);
                 AppendPrintLog(
-                    result.Succeeded ? "INFO" : "ERROR",
-                    result.Succeeded
-                        ? $"打印成功；布局={result.Job.SpaceName}；输出={finalOutput}"
-                        : $"打印失败；布局={result.Job.SpaceName}；输出={finalOutput}；错误={result.Error}");
+                    "INFO",
+                    $"开始打印 {started}/{selected.Count}；源文件={job.SourceFile}；布局={job.SpaceName}；输出={finalOutput}");
+                Visibility = System.Windows.Visibility.Visible;
+                Activate();
+                Pump();
             }
 
-            var failures = results.Where(result => !result.Succeeded).ToList();
-            if (failures.Count > 0)
+            // 开始一张、生成临时页与写入正式文件是三个不同的时点。
+            if (preview == null)
             {
-                throw new InvalidOperationException(string.Join("\n", failures.Select(result => result.Error?.Message)));
+                CustomPaperBatchPreparer.Prepare(selected, device);
+                var results = PdfRasterExport.PlotManyWithProgress(
+                    selected, device, SelectedStyle(), _document, _settings,
+                    beforeJob: job =>
+                    {
+                        ReportJob(job);
+                        _printCts.Token.ThrowIfCancellationRequested();
+                    },
+                    cancellationToken: _printCts.Token,
+                    afterJob: result =>
+                    {
+                        if (result.Succeeded && !mergeOnly) completed++;
+                        var finalOutput = originalPaths[result.Job];
+                        AppendPrintLog(result.Succeeded ? "INFO" : "ERROR", result.Succeeded
+                            ? $"{(mergeOnly ? "合并源页已生成" : "打印成功")}；布局={result.Job.SpaceName}；输出={finalOutput}"
+                            : $"打印失败；布局={result.Job.SpaceName}；输出={finalOutput}；错误={result.Error}");
+                    });
+                var failures = results.Where(result => !result.Succeeded).ToList();
+                if (failures.Count > 0)
+                {
+                    throw new InvalidOperationException(string.Join("\n", failures.Select(result => result.Error?.Message)));
+                }
+            }
+            else if (!mergeOnly)
+            {
+                // 只合并时直接读取预览原件，跳过单页输出及其进度、日志。
+                preview.PublishSelected(originalPaths, _settings, _printCts.Token, ReportJob, job =>
+                {
+                    completed++;
+                    AppendPrintLog("INFO", $"预览页保存成功；布局={job.SpaceName}；输出={originalPaths[job]}");
+                });
             }
 
             if (mergePdf)
@@ -2431,7 +2534,7 @@ public sealed partial class RectangleBatchPlotForm : Window
                 progress?.SetPhase("正在合并 PDF…", "请稍候，合并完成后会自动关闭进度窗口。");
                 Pump();
                 var mergeInputs = selected.Select(job => new PdfMergeInput(
-                    job.OutputPath,
+                    previewPages?[job] ?? job.OutputPath,
                     Path.GetFileNameWithoutExtension(originalPaths[job]),
                     OutputPaperNameResolver.Resolve(
                         job,
@@ -2452,10 +2555,13 @@ public sealed partial class RectangleBatchPlotForm : Window
                         _settings.MergePdfByPaperSize);
                 foreach (var mergePlan in mergePlans)
                 {
+                    Pump();
+                    _printCts.Token.ThrowIfCancellationRequested();
                     PdfDocumentService.Merge(
                         mergePlan.Inputs,
                         mergePlan.OutputPath,
                         _settings.UseFileNameAsPdfBookmark);
+                    if (mergeOnly) completed += mergePlan.Inputs.Count;
                     mergedOutputPaths.Add(mergePlan.OutputPath);
                     AppendPrintLog("INFO", $"合并 PDF 成功；输出={mergePlan.OutputPath}");
                 }
@@ -2506,7 +2612,7 @@ public sealed partial class RectangleBatchPlotForm : Window
             var printLogPath = SavePrintLog();
             var printLogText = BuildLogText(printLogPath);
             CloseProgressUi();
-            var stampNoticeText = StampSkipNotices.BuildSummaryText();
+            var stampNoticeText = StampSummary();
             MessageBox.Show(
                 this,
                 (mergePdf
@@ -2532,10 +2638,10 @@ public sealed partial class RectangleBatchPlotForm : Window
         catch (OperationCanceledException)
         {
             _status.Text = $"已停止（已完成 {completed} / {selected.Count}）";
-            AppendPrintLog("INFO", $"用户取消打印；已开始={completed}/{selected.Count}");
+            AppendPrintLog("INFO", $"用户取消打印；已开始={started}；已输出={completed}/{selected.Count}");
             var printLogPath = SavePrintLog();
             CloseProgressUi();
-            MessageBox.Show(this, $"打印已停止。\n已完成 {completed} / {selected.Count} 张。{BuildLogText(printLogPath)}" + StampSkipNotices.BuildSummaryText(), Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, $"打印已停止。\n已完成 {completed} / {selected.Count} 张。{BuildLogText(printLogPath)}" + StampSummary(), Title, MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
         {
@@ -2794,6 +2900,7 @@ public sealed partial class RectangleBatchPlotForm : Window
     private void UpdateVisuals()
     {
         var selected = _rows.Count(row => row.Selected);
+        _batchPreviewButton.IsEnabled = _printCts == null && !IsDwgOutput && !IsDwfOutput;
         var order = HasPickOrder ? "按选择顺序"
             : _hasAttributeIdentity && _settings.RectangleBatchSortMode != TitleBlockSortMode.Spatial
                 ? $"按图号（同号同名按{_settings.PrintOrder}）"

@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Media.Imaging;
 using Docnet.Core;
 using Docnet.Core.Converters;
 using Docnet.Core.Models;
@@ -91,6 +92,17 @@ public static class PdfRasterExport
         AppSettings settings,
         Action<PlotJob>? beforeJob = null,
         CancellationToken cancellationToken = default)
+        => PlotManyWithProgress(jobs, deviceName, styleSheet, currentDocument, settings, beforeJob, cancellationToken);
+
+    internal static List<PlotterService.PlotJobResult> PlotManyWithProgress(
+        IReadOnlyList<PlotJob> jobs,
+        string deviceName,
+        string styleSheet,
+        Document currentDocument,
+        AppSettings settings,
+        Action<PlotJob>? beforeJob = null,
+        CancellationToken cancellationToken = default,
+        Action<PlotterService.PlotJobResult>? afterJob = null)
     {
         if (jobs == null || jobs.Count == 0)
         {
@@ -108,7 +120,8 @@ public static class PdfRasterExport
         var rasterCount = originalPaths.Values.Count(IsRasterOutputPath);
         if (rasterCount == 0)
         {
-            return PlotterService.PlotMany(jobs, deviceName, styleSheet, currentDocument, settings, beforeJob, cancellationToken);
+            return PlotterService.PlotManyWithProgress(jobs, deviceName, styleSheet, currentDocument, settings,
+                beforeJob, cancellationToken, afterJob);
         }
 
         if (rasterCount != jobs.Count)
@@ -167,6 +180,7 @@ public static class PdfRasterExport
 
             foreach (var result in results)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var imagePath = originalPaths[result.Job];
                 var pdfPath = tempPaths[result.Job];
                 try
@@ -186,6 +200,8 @@ public static class PdfRasterExport
                     TryDeleteFile(pdfPath);
                     result.Job.OutputPath = imagePath;
                 }
+                // 临时 PDF 完成时还没有最终图片，必须等实际转图结束再计数。
+                afterJob?.Invoke(result);
             }
 
             return results;
@@ -259,11 +275,58 @@ public static class PdfRasterExport
             if (!loaded)
             {
                 throw new FileNotFoundException(
-                    "未找到或无法加载 pdfium.dll，无法将 PDF 转为 PNG/JPG。请把插件目录中的 pdfium.dll 与主 DLL 放在一起后重试。",
+                    "无法加载 pdfium.dll，请把插件目录中的 pdfium.dll 与主 DLL 放在一起后重试。",
                     candidates[0]);
             }
 
             _pdfiumLoaded = true;
+        }
+    }
+
+    /// <summary>仅用于屏幕显示。按视口限制像素数，避免加长纸按实际打印 DPI 展开。</summary>
+    internal static BitmapSource RenderPreview(string pdfPath, int edge)
+    {
+        EnsurePdfiumLoaded();
+        using var document = DocLib.Instance.GetDocReader(File.ReadAllBytes(pdfPath), new PageDimensions(edge, edge));
+        using var page = document.GetPageReader(0);
+        var width = page.GetPageWidth();
+        var height = page.GetPageHeight();
+        var pixels = page.GetImage(new NaiveTransparencyRemover(255, 255, 255));
+        var image = BitmapSource.Create(width, height, 96, 96, System.Windows.Media.PixelFormats.Bgr32,
+            null, pixels, checked(width * 4));
+        image.Freeze();
+        return image;
+    }
+
+    /// <summary>直接发布已检查过的 CAD 文件。预览图像不参与打印或合并。</summary>
+    internal static void PublishPreviewPage(string source, string target, AppSettings settings)
+    {
+        if (IsRasterOutputPath(target))
+        {
+            EnsurePdfiumLoaded();
+            ConvertPdfToImage(source, target, RasterExportSettings.NormalizeDpi(settings.RasterExportDpi),
+                RasterExportSettings.NormalizeJpegQuality(settings.RasterExportJpegQuality));
+            return;
+        }
+
+        if (!string.Equals(Path.GetExtension(target), ".pdf", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("预览无法输出到该格式：" + target);
+        }
+
+        // 跨盘复制时先写入目标目录中的临时文件，避免复制中断破坏旧文件。
+        var staged = Path.Combine(Path.GetDirectoryName(target)!, Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            File.Copy(source, staged);
+            if (File.Exists(target))
+                File.Replace(staged, target, null);
+            else
+                File.Move(staged, target);
+        }
+        finally
+        {
+            TryDeleteFile(staged);
         }
     }
 

@@ -69,7 +69,7 @@
         <!-- 顶部操作区：动作行 / 输出行 / 选项行 -->
         <StackPanel DockPanel.Dock="Top" Margin="10,4,10,2">
             <!-- 动作行 -->
-            <StackPanel Orientation="Horizontal">
+            <WrapPanel Orientation="Horizontal">
                 <Button x:Name="_scanCurrentBtn" Content="扫描当前图" MinWidth="108"
                         Style="{StaticResource PluginButtonStyle}" Margin="0,0,3,0"
                         Click="ScanCurrentDrawing_Click"
@@ -96,7 +96,11 @@
                         Style="{StaticResource PluginButtonStyle}" Margin="0,0,3,0"
                         Click="ThreePointRecognize_Click"
                         ToolTip="用三点图签库为清单里已有的图框补图名、图号、比例、图幅等字段；不重新扫描图框。库为空时请先到「三点图签信息库管理」新建。" />
-            </StackPanel>
+                <Button x:Name="_batchPreviewButton" Content="整批预览" MinWidth="98"
+                        Style="{StaticResource PluginButtonStyle}" Margin="12,0,0,0"
+                        Click="BatchPreview_Click" ToolTipService.ShowOnDisabled="True"
+                        ToolTip="在内置窗口连续查看勾选的图纸，可逐张取消勾选后直接打印。DWF 单独输出和 DWG 拆图不支持整批预览。" />
+            </WrapPanel>
 
             <!-- 输出行：输出目录 / 浏览 / 输出格式 / CTB / 设置 / 开始打印 -->
             <Grid Margin="0,4,0,0">

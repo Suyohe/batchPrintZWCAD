@@ -48,12 +48,26 @@ internal static class StampSkipNotices
     /// <summary>生成完成提示框附加文本；没有记录时返回空串。</summary>
     public static string BuildSummaryText()
     {
-        List<string> copy;
         lock (Sync)
         {
-            copy = new List<string>(Items);
+            return FormatSummary(Items);
         }
+    }
 
+    // 签章库的警告可能没有图号。在每张图完成时取出，保证它们也能按预览勾选过滤。
+    internal static string[] TakePageNotices()
+    {
+        lock (Sync)
+        {
+            var lines = Items.ToArray();
+            Items.Clear();
+            return lines;
+        }
+    }
+
+    internal static string FormatSummary(IEnumerable<string> notices)
+    {
+        var copy = notices.Distinct().ToList();
         if (copy.Count == 0)
         {
             return "";

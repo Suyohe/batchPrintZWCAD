@@ -100,7 +100,7 @@ public static partial class PlotterService
         string styleSheet,
         AppSettings settings,
         Action<PlotJob>? beforeJob,
-        List<PlotJobResult> results,
+        Action<PlotJobResult> report,
         CancellationToken cancellationToken)
     {
         using var scope = AcquireExternalDocument(sourceFile);
@@ -111,6 +111,7 @@ public static partial class PlotterService
         foreach (var job in jobs)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var result = new PlotJobResult { Job = job };
             try
             {
                 PrepareExternalSpace(doc, job, ref lastSpaceKey);
@@ -121,8 +122,6 @@ public static partial class PlotterService
                 {
                     PlotDatabase(doc.Database, doc.Name, job, deviceName, styleSheet, settings, doc);
                 }
-
-                results.Add(new PlotJobResult { Job = job });
             }
             catch (OperationCanceledException)
             {
@@ -130,8 +129,10 @@ public static partial class PlotterService
             }
             catch (Exception ex)
             {
-                results.Add(new PlotJobResult { Job = job, Error = ex });
+                result.Error = ex;
             }
+
+            report(result);
         }
     }
 

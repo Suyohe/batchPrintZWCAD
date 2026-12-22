@@ -63,8 +63,25 @@ public static partial class PlotterService
         AppSettings settings,
         Action<PlotJob>? beforeJob = null,
         CancellationToken cancellationToken = default)
+        => PlotManyWithProgress(jobs, deviceName, styleSheet, currentDocument, settings, beforeJob, cancellationToken);
+
+    internal static List<PlotJobResult> PlotManyWithProgress(
+        IReadOnlyList<PlotJob> jobs,
+        string deviceName,
+        string styleSheet,
+        Document currentDocument,
+        AppSettings settings,
+        Action<PlotJob>? beforeJob = null,
+        CancellationToken cancellationToken = default,
+        Action<PlotJobResult>? afterJob = null)
     {
         var results = new List<PlotJobResult>();
+        void Report(PlotJobResult result)
+        {
+            results.Add(result);
+            afterJob?.Invoke(result);
+        }
+
         var oldActive = CadApp.DocumentManager.MdiActiveDocument;
 
         EnsureTextGeometryMode(deviceName, settings.ConvertTextToGeometryWhenPlotting);
@@ -81,7 +98,7 @@ public static partial class PlotterService
                 {
                     if (group.Key == "__CURRENT__")
                     {
-                        PlotCurrentDocumentGroup(groupJobs, currentDocument, deviceName, styleSheet, settings, beforeJob, results, cancellationToken);
+                        PlotCurrentDocumentGroup(groupJobs, currentDocument, deviceName, styleSheet, settings, beforeJob, Report, cancellationToken);
                         continue;
                     }
 
@@ -92,7 +109,7 @@ public static partial class PlotterService
                         styleSheet,
                         settings,
                         beforeJob,
-                        results,
+                        Report,
                         cancellationToken);
                 }
                 catch (OperationCanceledException)
@@ -103,7 +120,7 @@ public static partial class PlotterService
                 {
                     foreach (var job in groupJobs.Where(job => !results.Any(x => ReferenceEquals(x.Job, job))))
                     {
-                        results.Add(new PlotJobResult { Job = job, Error = ex });
+                        Report(new PlotJobResult { Job = job, Error = ex });
                     }
                 }
             }
@@ -142,7 +159,7 @@ public static partial class PlotterService
             styleSheet,
             settings,
             null,
-            results,
+            results.Add,
             CancellationToken.None);
         var result = results.FirstOrDefault();
         if (result?.Error != null)
@@ -213,13 +230,14 @@ public static partial class PlotterService
         string styleSheet,
         AppSettings settings,
         Action<PlotJob>? beforeJob,
-        List<PlotJobResult> results,
+        Action<PlotJobResult> report,
         CancellationToken cancellationToken)
     {
         string? lastSpaceKey = null;
         foreach (var job in jobs)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var result = new PlotJobResult { Job = job };
             try
             {
                 beforeJob?.Invoke(job);
@@ -234,14 +252,14 @@ public static partial class PlotterService
 
                     PlotDatabase(currentDocument.Database, currentDocument.Name, job, deviceName, styleSheet, settings, currentDocument);
                 }
-
-                results.Add(new PlotJobResult { Job = job });
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                results.Add(new PlotJobResult { Job = job, Error = ex });
+                result.Error = ex;
             }
+
+            report(result);
         }
     }
 

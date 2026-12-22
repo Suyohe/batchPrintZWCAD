@@ -87,6 +87,16 @@ public sealed class LocalRectangle
 
 public sealed class PlotJob
 {
+    // 预览出图会改写路径、纸张尺寸和旋转状态，不能让这些值回写到清单。
+    internal PlotJob CopyForPreview(string temporaryPath)
+    {
+        var copy = (PlotJob)MemberwiseClone();
+        copy.DisplayOutputFileName = OutputFileName;
+        copy.OutputPath = temporaryPath;
+        copy.CornerPoints = (double[]?)CornerPoints?.Clone();
+        return copy;
+    }
+
     public bool Selected { get; set; } = true;
     public bool IsManualWindow { get; set; }
     public string SourceFile { get; set; } = "";
